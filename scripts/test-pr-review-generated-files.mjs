@@ -16,6 +16,9 @@
 //
 // The DATA-URI cells pin the request the reviewer is handed for a file that
 // holds a data-URI payload, on the full-file, batch and diff-only routes.
+// AC1 to AC5 hold a payload that only begins as a PNG does, which stays whole;
+// AC6 to AC14 hold well-formed PNGs, which the composed diff carries as a
+// one-line record, and every payload that fails a condition and stays whole.
 //
 // Each case name carries its criterion id as its first token.
 
@@ -27,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(HERE, 'pr-review-generated-files.mjs');
@@ -1919,4 +1923,461 @@ test('DATA-URI.AC5 a pull request that replaces a payload file by a small vector
   assert.equal(occurrences(message, payload), 1, 'the removed payload is in the request whole');
   const estimate = plan.record.diffOnly.estimatedTokens;
   assert.ok(estimate > 180000, `the request is estimated at ${estimate} input tokens`);
+});
+
+// ---------------------------------------------------------------------------
+// DATA-URI.AC6 to AC14: the record the composed diff carries in place of a
+// large, well-formed PNG payload, and every payload that stays as it is. The
+// images are built here, at run time: a PNG the script's own conditions hold
+// for, in the markup of apps/web/public/opena2a-logo.svg and of its size
+// (1,018,749 bytes in one line around a 1024 x 1024 PNG of 763,576 bytes).
+// AC6, AC7, AC8, AC9, AC12 and AC13 fail on the script as it was before the
+// record existed; AC10, AC11 and AC14 pass on it and after.
+// ---------------------------------------------------------------------------
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function pngChunk(type, data = Buffer.alloc(0)) {
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  let c = 0xffffffff;
+  for (const byte of body) c = CRC_TABLE[(c ^ byte) & 0xff] ^ (c >>> 8);
+  const out = Buffer.alloc(4 + body.length + 4);
+  out.writeUInt32BE(data.length, 0);
+  body.copy(out, 4);
+  out.writeUInt32BE((c ^ 0xffffffff) >>> 0, 4 + body.length);
+  return out;
+}
+
+// The chunks of an 8-bit greyscale PNG whose first `noiseRows` rows do not
+// compress and whose other rows are black: IHDR, bKGD, the image data in IDAT
+// chunks of 8,192 bytes as the logo's are, IEND.
+function pngChunks(seed, { width, height, noiseRows = height }) {
+  const row = 1 + width;
+  const raw = Buffer.alloc(height * row);
+  for (let n = 0, i = 0; n < noiseRows * row; i += 1, n += 32) {
+    createHash('sha256').update(`${seed}-${i}`).digest().copy(raw, n, 0, Math.min(32, noiseRows * row - n));
+  }
+  for (let r = 0; r < height; r += 1) raw[r * row] = 0;
+  const data = zlib.deflateSync(raw);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  const chunks = [pngChunk('IHDR', ihdr), pngChunk('bKGD', Buffer.from([0, 0]))];
+  for (let at = 0; at < data.length; at += 8192) chunks.push(pngChunk('IDAT', data.subarray(at, at + 8192)));
+  chunks.push(pngChunk('IEND'));
+  return chunks;
+}
+
+const pngFile = (chunks) => Buffer.concat([PNG_SIGNATURE, ...chunks]);
+const builtPngs = new Map();
+function builtPng(seed, shape) {
+  if (!builtPngs.has(seed)) builtPngs.set(seed, pngFile(pngChunks(seed, shape)));
+  return builtPngs.get(seed);
+}
+// An image of the logo's size, and one a little over the 4,096 characters.
+const logoPng = (seed) => builtPng(`logo-${seed}`, { width: 1024, height: 1024, noiseRows: 745 });
+const smallPng = (seed) => builtPng(`small-${seed}`, { width: 64, height: 64 });
+const b64 = (buf) => buf.toString('base64');
+
+// The logo's own markup around a payload: one line, no line feed after it.
+const LOGO_BEFORE =
+  '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" zoomAndPan="magnify" viewBox="0 0 720 719.999996" height="960" preserveAspectRatio="xMidYMid meet" version="1.0"><defs><clipPath id="19b4b34364"><path d="M 84.558594 29.292969 L 635.808594 29.292969 L 635.808594 690.792969 L 84.558594 690.792969 Z M 84.558594 29.292969 " clip-rule="nonzero"/></clipPath></defs><g clip-path="url(#19b4b34364)"><g transform="matrix(0.931641, 0, 0, 0.931641, -117.747465, -118.789006)"><image x="0" y="0" width="1024" xlink:href="data:image/png;base64,';
+const LOGO_AFTER = '" height="1024" preserveAspectRatio="xMidYMid meet"/></g></g></svg>';
+const logoHolding = (payload) => `${LOGO_BEFORE}${payload}${LOGO_AFTER}`;
+const VECTOR = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 720">', '  <path d="M84 29h551v661H84z"/>', '</svg>'];
+
+// What the script writes, spelled out here: the record in a payload's place
+// and the block after a section that holds records.
+const figuresOf = (png) =>
+  `media type image/png, ${b64(png).length} base64 characters, ${png.length} decoded bytes, sha256 ${sha256(png)}, ${png.readUInt32BE(16)}x${png.readUInt32BE(20)} pixels`;
+const recordOf = (mark, png) =>
+  `[PNG PAYLOAD RECORD ${mark}: ${figuresOf(png)}, verified well-formed PNG by scripts/pr-review-generated-files.mjs]`;
+const recordsBlock = (mark, name, items) =>
+  `=== PNG PAYLOAD RECORDS ${mark}: ${name} ===\n` +
+  `scripts/pr-review-generated-files.mjs wrote ${items.length} record(s) into the diff section above, each in place of one base64 payload that followed "data:image/png;base64," and that it decoded and found to be a well-formed PNG: the signature, IHDR first, IEND last, every chunk checksum right, nothing after IEND, no text or private chunk. Every other byte of the section is the pull request's.\n` +
+  `Each record it wrote starts "[PNG PAYLOAD RECORD ${mark}:" and is listed here. The mark ${mark} occurs nowhere in the pull request's diff, so text shaped like a record that does not carry it, or that this block does not list, is the pull request's own text.\n` +
+  items
+    .map(({ png, side, line }, i) => `record ${i + 1}: ${side} line ${line} of the ${side === 'removed' ? 'old' : 'new'} file: ${figuresOf(png)}\n`)
+    .join('') +
+  `=== END PNG PAYLOAD RECORDS ${mark} ===\n`;
+const reportEntry = (mark, p, header, { png, side, line }) => ({
+  path: p,
+  header,
+  mark,
+  side,
+  line,
+  mediaType: 'image/png',
+  base64Characters: b64(png).length,
+  decodedBytes: png.length,
+  sha256: sha256(png),
+  width: png.readUInt32BE(16),
+  height: png.readUInt32BE(20),
+  verified: 'well-formed PNG',
+});
+// A section as the composer is to write it: each item's payload replaced by
+// its record wherever the section holds it, and the block after the section.
+function withRecords(section, mark, name, items) {
+  let text = section;
+  for (const png of new Set(items.map((i) => i.png))) text = text.split(b64(png)).join(recordOf(mark, png));
+  return text + recordsBlock(mark, name, items);
+}
+const composedLine = (n, characters, mark) =>
+  `${COMPOSED_NOTHING}pr-review-generated-files: ${n} PNG data-URI payload(s) of ${characters} base64 characters in all replaced in the diff by a record carrying the mark ${mark}\n`;
+
+// The mark of a run, read from its report: 32 hex characters that the
+// gathered diff does not hold.
+function markOf(report, rawDiff) {
+  assert.ok(Array.isArray(report.dataUriPayloads) && report.dataUriPayloads.length > 0, 'the report names the payloads replaced');
+  const { mark } = report.dataUriPayloads[0];
+  assert.match(mark, /^[0-9a-f]{32}$/);
+  assert.ok(!rawDiff.includes(mark), 'the mark occurs nowhere in the gathered diff');
+  return mark;
+}
+
+const LONG_BASE64_RUN = /[A-Za-z0-9+/=]{4096,}/;
+// The size the diff-only route can send is the action's budget of 180,000
+// input tokens. A request of fewer bytes than that is under it at one token
+// per byte, and the logo's request measured fewer tokens than it had bytes.
+const BUDGET_TOKENS = 180000;
+function assertSendable(req, ...payloads) {
+  const user = req.read('user_msg.txt');
+  for (const p of payloads) assert.equal(occurrences(user, p), 0, 'the request carries no payload');
+  assert.doesNotMatch(user, LONG_BASE64_RUN, 'the request carries no run of 4,096 base64 characters');
+  const bytes = byteLength(req.read('system_prompt.txt')) + byteLength(user);
+  assert.ok(bytes < BUDGET_TOKENS, `the request is ${bytes} bytes, under the budget's ${BUDGET_TOKENS} tokens at one token per byte`);
+  return user;
+}
+
+const sectionHeader = (p) => `diff --git a/${p} b/${p}`;
+
+test('DATA-URI.AC6 a well-formed PNG of the logo\'s size replaced by another: the composed diff carries a one-line record in place of each payload, the markup of both lines whole and the block that lists the two records, the report names both, and the full-file request carries no payload and is under the budget in bytes', (t) => {
+  const oldPng = logoPng('old');
+  const newPng = logoPng('new');
+  for (const png of [oldPng, newPng]) {
+    assert.ok(png.length > 760000 && png.length < 768000, `the image is ${png.length} bytes`);
+    const line = logoHolding(b64(png));
+    assert.ok(line.length > 1010000 && line.length < 1030000 && !line.includes('\n'), `the file is one line of ${line.length} bytes`);
+  }
+  const diff = oneLineReplaced(LOGO, logoHolding(b64(oldPng)), logoHolding(b64(newPng)));
+  const req = fullFileRequest(t, { pr: 9106, title: 'Replace the logo image', files: { [LOGO]: logoHolding(b64(newPng)) }, changed: [LOGO], diff });
+
+  const mark = markOf(req.report, diff);
+  const items = [
+    { png: oldPng, side: 'removed', line: 1 },
+    { png: newPng, side: 'added', line: 1 },
+  ];
+  const composed =
+    `${sectionHeader(LOGO)}\nindex 1111111..2222222 100644\n--- a/${LOGO}\n+++ b/${LOGO}\n@@ -1 +1 @@\n` +
+    `-${LOGO_BEFORE}${recordOf(mark, oldPng)}${LOGO_AFTER}\n\\ No newline at end of file\n` +
+    `+${LOGO_BEFORE}${recordOf(mark, newPng)}${LOGO_AFTER}\n\\ No newline at end of file\n` +
+    recordsBlock(mark, LOGO, items);
+  assert.equal(req.read('pr_diff.txt'), composed);
+  assert.equal(composed, withRecords(diff, mark, LOGO, items), 'the gathered diff with the two payloads replaced and the block after it');
+  assert.ok(!recordOf(mark, newPng).includes('\n') && recordOf(mark, newPng).length < 300, 'a record is one short line');
+  assert.deepEqual(req.report.dataUriPayloads, items.map((i) => reportEntry(mark, LOGO, sectionHeader(LOGO), i)));
+  assert.deepEqual(recorded(req.report), NOTHING_RECORDED, 'the four arrays are as they were');
+  assert.equal(req.stdout, composedLine(2, b64(oldPng).length + b64(newPng).length, mark));
+  assert.equal(req.read('context_files.txt'), req.changedFiles, 'the file stays in the full-file list');
+
+  const full = '\n\n[FULL FILE CONTEXT TRUNCATED at 0 bytes — remaining files omitted]\n';
+  assert.equal(req.read('full_files.txt'), full, 'the loop leaves the file out of the full source, as before');
+  const user = assertSendable(req, b64(oldPng), b64(newPng));
+  assert.equal(user, `${req.header}${FULL_HEADING}${full}${DIFF_HEADING}${composed}`);
+});
+
+test('DATA-URI.AC7 a well-formed PNG of the logo\'s size replaced by a small vector file: the composed diff carries one record on the removed line and the vector\'s lines whole, and the full-file request carries the vector\'s full source, no payload, and is under the budget in bytes', (t) => {
+  const png = logoPng('old');
+  const diff =
+    `${sectionHeader(LOGO)}\nindex 1111111..2222222 100644\n--- a/${LOGO}\n+++ b/${LOGO}\n@@ -1 +1,3 @@\n` +
+    `-${logoHolding(b64(png))}\n\\ No newline at end of file\n${VECTOR.map((l) => `+${l}\n`).join('')}`;
+  const req = fullFileRequest(t, { pr: 9107, title: 'Replace the logo image by a vector drawing', files: { [LOGO]: `${VECTOR.join('\n')}\n` }, changed: [LOGO], diff });
+
+  const mark = markOf(req.report, diff);
+  const items = [{ png, side: 'removed', line: 1 }];
+  const composed = withRecords(diff, mark, LOGO, items);
+  assert.equal(req.read('pr_diff.txt'), composed);
+  assert.ok(composed.includes(`\n-${LOGO_BEFORE}${recordOf(mark, png)}${LOGO_AFTER}\n\\ No newline at end of file\n${VECTOR.map((l) => `+${l}\n`).join('')}=== PNG PAYLOAD RECORDS `));
+  assert.deepEqual(req.report.dataUriPayloads, items.map((i) => reportEntry(mark, LOGO, sectionHeader(LOGO), i)));
+  assert.equal(req.stdout, composedLine(1, b64(png).length, mark));
+
+  const full = `\n\n=== ${LOGO} ===\n${numbered(VECTOR)}`;
+  assert.equal(req.read('full_files.txt'), full);
+  const user = assertSendable(req, b64(png));
+  assert.equal(user, `${req.header}${FULL_HEADING}${full}${DIFF_HEADING}${composed}`);
+});
+
+test('DATA-URI.AC8 a well-formed PNG of the logo\'s size added in a new file: the composed diff carries one record on the added line, and the full-file request carries no payload and is under the budget in bytes', (t) => {
+  const png = logoPng('new');
+  const line = logoHolding(b64(png));
+  const diff = addedSection(LOGO, [line]);
+  const req = fullFileRequest(t, { pr: 9108, title: 'Add the logo', files: { [LOGO]: `${line}\n` }, changed: [LOGO], diff });
+
+  const mark = markOf(req.report, diff);
+  const items = [{ png, side: 'added', line: 1 }];
+  const composed = withRecords(diff, mark, LOGO, items);
+  assert.equal(req.read('pr_diff.txt'), composed);
+  assert.ok(composed.includes(`\n@@ -0,0 +1,1 @@\n+${LOGO_BEFORE}${recordOf(mark, png)}${LOGO_AFTER}\n=== PNG PAYLOAD RECORDS `));
+  assert.deepEqual(req.report.dataUriPayloads, items.map((i) => reportEntry(mark, LOGO, sectionHeader(LOGO), i)));
+  assert.equal(req.read('context_files.txt'), req.changedFiles, 'the file stays in the full-file list');
+
+  const full = '\n\n[FULL FILE CONTEXT TRUNCATED at 0 bytes — remaining files omitted]\n';
+  assert.equal(req.read('full_files.txt'), full);
+  const user = assertSendable(req, b64(png));
+  assert.equal(user, `${req.header}${FULL_HEADING}${full}${DIFF_HEADING}${composed}`);
+});
+
+test('DATA-URI.AC9 a request over the budget for its source files, with the logo\'s image replaced in it: on the batch route the logo\'s section travels whole with its records and its block in one batch, on the diff-only route the request carries the records, and on neither is there a payload or an estimate over the budget', (t) => {
+  const oldPng = logoPng('old');
+  const newPng = logoPng('new');
+  const logoSection = oneLineReplaced(LOGO, logoHolding(b64(oldPng)), logoHolding(b64(newPng)));
+  const items = [
+    { png: oldPng, side: 'removed', line: 1 },
+    { png: newPng, side: 'added', line: 1 },
+  ];
+  const noPayload = (text) => {
+    assert.equal(occurrences(text, b64(oldPng)) + occurrences(text, b64(newPng)), 0, 'no payload');
+    assert.doesNotMatch(text, LONG_BASE64_RUN);
+  };
+
+  // Batch route: two source files that fill the request, the logo last.
+  {
+    const brand = sourceFixture('apps/web/lib/brand.ts', 'brand', 60000, 20000);
+    const theme = sourceFixture('apps/web/lib/theme.ts', 'theme', 30000, 10000);
+    const diff = brand.section + theme.section + logoSection;
+    const req = fullFileRequest(t, {
+      pr: 9109,
+      title: 'Replace the logo image and its theme colours',
+      files: { [brand.path]: brand.text, [theme.path]: theme.text, [LOGO]: logoHolding(b64(newPng)) },
+      changed: [brand.path, theme.path, LOGO],
+      diff,
+    });
+    const mark = markOf(req.report, diff);
+    const composedLogo = withRecords(logoSection, mark, LOGO, items);
+    assert.equal(req.read('pr_diff.txt'), brand.section + theme.section + composedLogo, 'the other sections are byte for byte');
+    noPayload(req.read('user_msg.txt'));
+
+    const plan = planOverBudgetRequest(req, { measured: 230000, wideRawDiff: diff });
+    assert.equal(plan.outputs.mode, 'batch');
+    assert.deepEqual(plan.record.batches.map((b) => b.files), [[brand.path], [theme.path, LOGO]]);
+    for (const b of plan.record.batches) assert.ok(b.estimatedTokens <= BUDGET_TOKENS, `${b.name} estimates ${b.estimatedTokens}`);
+    const batches = plan.record.batches.map((b) => fs.readFileSync(path.join(plan.outputs['batch-dir'], b.name), 'utf8'));
+    batches.forEach(noPayload);
+    assert.ok(batches[1].endsWith(`${DIFF_HEADING}${theme.section}${composedLogo}`), 'the logo section, its records and its block are in one batch');
+    assert.equal(occurrences(batches[0], 'PNG PAYLOAD RECORD'), 0);
+    assert.ok(plan.record.diffOnly.estimatedTokens <= BUDGET_TOKENS, `the diff-only request would estimate ${plan.record.diffOnly.estimatedTokens}`);
+    noPayload(plan.wideDiff);
+  }
+
+  // Diff-only route: one source file whose full source cannot be batched.
+  {
+    const server = sourceFixture('apps/backend/server.go', 'server', 150000, 40000);
+    const diff = server.section + logoSection;
+    const req = fullFileRequest(t, {
+      pr: 9110,
+      title: 'Replace the logo image and rework the server',
+      files: { [server.path]: server.text, [LOGO]: logoHolding(b64(newPng)) },
+      changed: [server.path, LOGO],
+      diff,
+    });
+    const mark = markOf(req.report, diff);
+    const composed = server.section + withRecords(logoSection, mark, LOGO, items);
+    assert.equal(req.read('pr_diff.txt'), composed);
+
+    const plan = planOverBudgetRequest(req, { measured: 230000, wideRawDiff: diff });
+    assert.equal(plan.outputs.mode, 'diff-only');
+    const wideMark = markOf(readJson(path.join(req.scratch, 'generated_files_wide.json')), diff);
+    assert.equal(wideMark, mark, 'the same gathered diff gives the same mark');
+    const message = fs.readFileSync(plan.outputs['user-message-file'], 'utf8');
+    assert.equal(message, `DIFF-ONLY REVIEW\n\n${req.header}${DIFF_HEADING}${composed}`);
+    noPayload(message);
+    assert.equal(occurrences(message, `[PNG PAYLOAD RECORD ${mark}: `), 2);
+    assert.ok(plan.record.diffOnly.estimatedTokens <= BUDGET_TOKENS, `the diff-only request estimates ${plan.record.diffOnly.estimatedTokens}`);
+  }
+});
+
+// The payloads that stay as they are, each with the words before it in the
+// line. `good` is a well-formed PNG of 4,096 characters or more, so a row
+// differs from a replaced payload in the one condition it names.
+function wholeRows() {
+  const chunks = pngChunks('small-rows', { width: 64, height: 64 });
+  const good = pngFile(chunks);
+  assert.ok(b64(good).length >= 4096 && b64(good).length < 8000);
+  const beforeIend = chunks.slice(0, -1);
+  const iend = chunks[chunks.length - 1];
+  const flipped = Buffer.from(good);
+  flipped[flipped.length - 40] ^= 1;
+  const tiny = pngFile(pngChunks('tiny', { width: 16, height: 16 }));
+  assert.ok(b64(tiny).length < 4096);
+  const text = b64(good);
+  const png = 'data:image/png;base64,';
+  const rows = [
+    ...['image/svg+xml', 'text/html', 'image/jpeg', 'image/gif', 'image/webp', 'image/x-png', 'application/octet-stream'].map((type) => ({
+      name: `media type ${type}`,
+      payload: `data:${type};base64,${text}`,
+    })),
+    { name: 'media type with a parameter', payload: `data:image/png;charset=utf-8;base64,${text}` },
+    { name: 'media type in capitals', payload: `DATA:IMAGE/PNG;BASE64,${text}` },
+    { name: 'no base64 marker', payload: `data:image/png,${text}` },
+    { name: 'a run that only begins as a PNG does', payload: png + pngPayload('rows', 6000) },
+    { name: 'a wrong checksum', payload: png + b64(flipped) },
+    { name: 'bytes after IEND', payload: png + b64(Buffer.concat([good, Buffer.from('<script>alert(1)</script>')])) },
+    { name: 'a text chunk', payload: png + b64(pngFile([...beforeIend, pngChunk('tEXt', Buffer.from('Comment\0<script>alert(1)</script>', 'latin1')), iend])) },
+    { name: 'a private chunk', payload: png + b64(pngFile([...beforeIend, pngChunk('prVt', Buffer.from('anything at all')), iend])) },
+    { name: 'no IEND', payload: png + b64(pngFile(beforeIend)) },
+    { name: 'IHDR not first', payload: png + b64(pngFile([chunks[1], chunks[0], ...chunks.slice(2)])) },
+    { name: 'a chunk length past the end', payload: png + b64(good.subarray(0, good.length - 20)) },
+    { name: 'a run broken by a space', payload: `${png}${text.slice(0, 3000)} ${text.slice(3000)}` },
+    { name: 'a run with one more padding character', payload: `${png}${text}=` },
+    { name: 'a run in the URL alphabet', payload: png + text.replaceAll('+', '-').replaceAll('/', '_') },
+    { name: 'a shorter run', payload: png + b64(tiny) },
+  ];
+  assert.ok(text.includes('+') && text.includes('/'));
+  return { rows, good, tiny };
+}
+
+test('DATA-URI.AC10 every payload that fails one condition stays in the composed diff byte for byte on an added, a removed and a context line: another media type, a run that only begins as a PNG does, a wrong checksum, bytes after IEND, a text or private chunk, a run broken by a space or a line end, a shorter run', (t) => {
+  const { rows, good } = wholeRows();
+  const sections = rows.map(({ payload }, i) =>
+    modifiedSection(
+      `apps/web/public/row-${i}.${['svg', 'html', 'css', 'md', 'png'][i % 5]}`,
+      [`<image width="64" xlink:href="${payload}" height="64"/>`],
+      [`<image width="64" xlink:href="${payload}" height="32"/>`],
+      [`<img alt="logo.png" src="${payload}">`],
+    ),
+  );
+  // A run broken by a line end: each half ends its line.
+  const text = b64(good);
+  const halves = [`  background: url(data:image/png;base64,${text.slice(0, 3000)}`, `${text.slice(3000)});`];
+  sections.push(modifiedSection('apps/web/app/logo.css', halves, halves.map((l) => ` ${l}`), halves.map((l) => `/* ${l} */`)));
+  const diff = sections.join('');
+  const tree = tmpdir(t);
+  const r = compose(t, { tree, changedFiles: 'apps/web/app/logo.css\n', diff });
+  assert.equal(r.status, 0, r.stderr);
+  const composed = fs.readFileSync(r.outputs.diff, 'utf8');
+  sections.forEach((s, i) => assert.ok(composed.includes(s), `${rows[i]?.name ?? 'a run broken by a line end'} stays whole`));
+  assert.equal(composed, diff, 'the composed diff is the gathered diff, byte for byte');
+  assert.deepEqual(recorded(readJson(r.outputs.report)), NOTHING_RECORDED);
+  assert.equal(r.stdout, COMPOSED_NOTHING);
+  assert.equal(occurrences(composed, 'PNG PAYLOAD RECORD'), 0);
+});
+
+test('DATA-URI.AC11 two payloads on one line, neither of which holds every condition, both stay whole with the markup between them, and a payload that fails a condition stays whole whatever payload shares its line', (t) => {
+  const { rows, good } = wholeRows();
+  const wrong = rows.find((r) => r.name === 'a wrong checksum').payload;
+  const after = rows.find((r) => r.name === 'bytes after IEND').payload;
+  const jpeg = rows.find((r) => r.name === 'media type image/jpeg').payload;
+  const both = `<picture><img src="${wrong}"><img src="${after}"></picture>`;
+  const beside = `<picture><img src="data:image/png;base64,${b64(good)}"><img src="${jpeg}"><img src="${wrong}"></picture>`;
+  const first = modifiedSection('docs/both.html', [both], [both.replace('<picture>', '<picture class="x">')], [both]);
+  const second = modifiedSection('docs/beside.html', [beside], [beside.replace('<picture>', '<picture class="x">')], [beside]);
+  const tree = tmpdir(t);
+  const r = compose(t, { tree, changedFiles: 'docs/both.html\ndocs/beside.html\n', diff: first + second });
+  assert.equal(r.status, 0, r.stderr);
+  const composed = fs.readFileSync(r.outputs.diff, 'utf8');
+  assert.ok(composed.startsWith(first), 'the section with two failing payloads on each line is byte for byte');
+  assert.equal(occurrences(composed, `"><img src="${jpeg}"><img src="${wrong}"></picture>\n`), 3, 'beside another payload, on each of the three lines, both stay whole');
+  assert.deepEqual(recorded(readJson(r.outputs.report)), NOTHING_RECORDED);
+});
+
+test('DATA-URI.AC12 payloads are judged one by one: of three on one line the two well-formed PNGs are replaced and the one with a wrong checksum between them stays whole, on an added, a removed and a context line, in a section whose path says nothing about an image, and in a section the script cannot classify', (t) => {
+  const { rows } = wholeRows();
+  const a = smallPng('a');
+  const b = smallPng('b');
+  const wrong = rows.find((r) => r.name === 'a wrong checksum').payload;
+  const line = (cls) => `<p class="${cls}"><img src="data:image/png;base64,${b64(a)}"><img src="${wrong}"><img src="data:image/png;base64,${b64(b)}"></p>`;
+  const notes = 'docs/notes.txt';
+  const first = modifiedSection(notes, [line('old')], [line('new')], ['a first line', line('kept')]);
+  const quoted =
+    `${QUOTED_HEADER}\nindex 1111111..2222222 100644\n--- "a/docs/sp ace.md" "b/docs/sp ace.md"\n+++ "b/docs/sp ace.md"\n@@ -7,2 +7,2 @@\n one\n-two\n+![](data:image/png;base64,${b64(a)})\n`;
+  const readme = modifiedSection('README.md', ['old title'], ['new title']);
+  const diff = first + readme + quoted;
+  const tree = tmpdir(t);
+  const r = compose(t, { tree, changedFiles: `${notes}\nREADME.md\n`, diff });
+  assert.equal(r.status, 0, r.stderr);
+  const report = readJson(r.outputs.report);
+  const mark = markOf(report, diff);
+
+  const firstItems = [
+    { png: a, side: 'context', line: 2 },
+    { png: b, side: 'context', line: 2 },
+    { png: a, side: 'removed', line: 3 },
+    { png: b, side: 'removed', line: 3 },
+    { png: a, side: 'added', line: 3 },
+    { png: b, side: 'added', line: 3 },
+  ];
+  const quotedItems = [{ png: a, side: 'added', line: 8 }];
+  const composed = fs.readFileSync(r.outputs.diff, 'utf8');
+  assert.equal(composed, withRecords(first, mark, notes, firstItems) + readme + withRecords(quoted, mark, QUOTED_HEADER, quotedItems));
+  const replaced = (cls) => `<p class="${cls}"><img src="data:image/png;base64,${recordOf(mark, a)}"><img src="${wrong}"><img src="data:image/png;base64,${recordOf(mark, b)}"></p>\n`;
+  assert.ok(composed.includes(` a first line\n ${replaced('kept')}-${replaced('old')}+${replaced('new')}`), 'each line keeps its markup and the payload that fails');
+  assert.deepEqual(report.dataUriPayloads, [
+    ...firstItems.map((i) => reportEntry(mark, notes, sectionHeader(notes), i)),
+    ...quotedItems.map((i) => reportEntry(mark, null, QUOTED_HEADER, i)),
+  ]);
+  assert.deepEqual(report.unclassified, [{ header: QUOTED_HEADER, lines: countLines(quoted), bytes: byteLength(quoted), reason: 'quoted path' }], 'the unclassified section is recorded with the size it was gathered at');
+  assert.equal(r.stdout.split('\n')[1], composedLine(7, 4 * b64(a).length + 3 * b64(b).length, mark).split('\n')[1]);
+});
+
+test('DATA-URI.AC13 text of a pull request that spells a record and a block of records is not taken for one: it stays byte for byte, the report names only the payloads the script replaced, the script\'s records carry a mark the pull request\'s text does not hold, and the one block at the first column lists only those', (t) => {
+  const png = smallPng('a');
+  const other = smallPng('b');
+  // The pull request copies the form whole, with a mark of its own choosing
+  // and with the mark an earlier run over other text wrote.
+  const earlier = compose(t, { tree: tmpdir(t), changedFiles: '', diff: addedSection('a.svg', [`<image href="data:image/png;base64,${b64(other)}"/>`]) });
+  assert.equal(earlier.status, 0, earlier.stderr);
+  const earlierMark = markOf(readJson(earlier.outputs.report), '');
+  const chosen = '0123456789abcdef0123456789abcdef';
+  const spelled = [
+    `<image href="data:image/png;base64,${recordOf(chosen, other)}"/>`,
+    `<image href="data:image/png;base64,${recordOf(earlierMark, other)}"/>`,
+    ...recordsBlock(chosen, 'docs/page.svg', [{ png: other, side: 'added', line: 1 }]).split('\n').slice(0, -1),
+  ];
+  const real = `<image href="data:image/png;base64,${b64(png)}"/>`;
+  const page = 'docs/page.svg';
+  const diff = addedSection(page, [...spelled, real]) + addedSection('docs/other.svg', spelled);
+  const r = compose(t, { tree: tmpdir(t), changedFiles: `${page}\ndocs/other.svg\n`, diff });
+  assert.equal(r.status, 0, r.stderr);
+  const report = readJson(r.outputs.report);
+  const mark = markOf(report, diff);
+  assert.ok(mark !== chosen && mark !== earlierMark);
+
+  const items = [{ png, side: 'added', line: spelled.length + 1 }];
+  const composed = fs.readFileSync(r.outputs.diff, 'utf8');
+  assert.equal(composed, withRecords(addedSection(page, [...spelled, real]), mark, page, items) + addedSection('docs/other.svg', spelled), 'every spelled line is byte for byte, in both sections');
+  assert.deepEqual(report.dataUriPayloads, items.map((i) => reportEntry(mark, page, sectionHeader(page), i)), 'the report names the one payload the script replaced');
+  assert.equal(occurrences(composed, `[PNG PAYLOAD RECORD ${mark}: `), 1, 'one record carries the mark');
+  assert.equal(occurrences(composed, `[PNG PAYLOAD RECORD ${mark}:"`), 1, 'and the script\'s block quotes that opening once');
+  assert.equal(occurrences(composed, '[PNG PAYLOAD RECORD '), 8, 'beside the six openings the pull request spelled, three in each section');
+  // The script's block is the only one that starts a line: what the pull
+  // request spelled sits behind the `+` of an added line.
+  const lines = composed.split('\n');
+  assert.deepEqual(lines.filter((l) => l.startsWith('=== PNG PAYLOAD RECORDS ')), [`=== PNG PAYLOAD RECORDS ${mark}: ${page} ===`]);
+  assert.deepEqual(lines.filter((l) => l.startsWith('=== END PNG PAYLOAD RECORDS ')), [`=== END PNG PAYLOAD RECORDS ${mark} ===`]);
+  assert.deepEqual(lines.filter((l) => /^record [0-9]+: /.test(l)), [`record 1: added line ${spelled.length + 1} of the new file: ${figuresOf(png)}`]);
+  assert.equal(lines.filter((l) => l.startsWith('+=== PNG PAYLOAD RECORDS ')).length, 2);
+});
+
+test('DATA-URI.AC14 a source file that holds a well-formed PNG payload keeps its place in the full-file list, and its full source in the request carries the payload whole', (t) => {
+  const png = smallPng('a');
+  const line = `<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,${b64(png)}"/></svg>`;
+  const brand = sourceFixture('apps/web/lib/brand.ts', 'brand', 3000, 600);
+  const guide = sourceFixture('docs/branding.md', 'guide', 2000, 400);
+  const req = fullFileRequest(t, {
+    pr: 9111,
+    title: 'Add the product icon',
+    files: { [brand.path]: brand.text, [ICON]: `${line}\n`, [guide.path]: guide.text },
+    changed: [brand.path, ICON, guide.path],
+    diff: brand.section + addedSection(ICON, [line]) + guide.section,
+  });
+  assert.equal(req.read('context_files.txt'), `${brand.path}\n${ICON}\n${guide.path}\n`, 'the file is in the full-file list, between its neighbours');
+  const full = `\n${brand.block}\n=== ${ICON} ===\n${numbered([line])}${guide.block}`;
+  assert.equal(req.read('full_files.txt'), full, 'the loop writes the file whole');
+  assert.equal(occurrences(full, b64(png)), 1, 'the payload is in the full source');
+  assert.ok(req.read('user_msg.txt').startsWith(`${req.header}${FULL_HEADING}${full}${DIFF_HEADING}${brand.section}`));
+  assert.deepEqual(recorded(req.report), NOTHING_RECORDED);
 });

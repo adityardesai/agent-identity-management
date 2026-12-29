@@ -11,6 +11,37 @@ forward the platform follows [Semantic Versioning](https://semver.org/spec/v2.0.
 
 ## [Unreleased]
 
+### Changed: the automated review's diff carries a one-line record in place of a large, well-formed PNG data-URI payload
+
+Part of #615. The reviewer is handed, in place of each such payload in the diff, one line that names what was taken
+out: the media type, the count of base64 characters, the decoded byte count, the SHA-256 of the decoded bytes, the
+width and height, and that `scripts/pr-review-generated-files.mjs` found a well-formed PNG. How that was verified:
+the script decodes the payload and reads the bytes with Node built-ins.
+
+- A payload is replaced when all of this holds: it follows `data:image/png;base64,` on an added, a removed or a
+  context line of the diff; it is one unbroken run of at least 4,096 base64 characters; the run is strict base64;
+  and it decodes to a well-formed PNG: the signature, a 13-byte IHDR first, an empty IEND last, every chunk length
+  inside the data, every chunk checksum right, nothing after IEND, and no chunk type outside IHDR, PLTE, IDAT, IEND,
+  tRNS, gAMA, cHRM, sRGB, sBIT, bKGD, pHYs. No file name, path or extension is read.
+- Every other payload stays in the diff byte for byte: another media type, a run that only begins as a PNG does, a
+  wrong checksum, bytes after IEND, a text or private chunk, a run broken by a space or a line end, a shorter run.
+  Every other byte of the diff stays too, the markup on the payload's own line included.
+- The full-file context list is composed as before, and `.github/workflows/pr-review.yml` is not changed. The
+  workflow's loop already leaves a file over 200,000 bytes out of the full source.
+- Each record carries a mark of 32 hex characters that occurs nowhere in the gathered diff, and each section that
+  holds a record is followed by a block, starting at the first column, that states the mark and lists the section's
+  records. Text of a pull request that spells a record carries no such mark and is in no such block, so it is not
+  taken for one. The report's new `dataUriPayloads` array names each replacement (path, side of the diff, line and
+  the figures above) and nothing else. Its four other arrays, the line the composer prints when it replaced
+  nothing, and the enforce mode are as they were.
+- Measured with the composer on `apps/web/public/opena2a-logo.svg` shown removed: the section goes from 1,018,975
+  bytes to 2,206, and the record gives 1,018,104 base64 characters, 763,576 decoded bytes and 1024x1024 pixels.
+- `scripts/test-pr-review-generated-files.mjs`, cells DATA-URI.AC6 to AC14, build their PNGs at run time. AC6 to
+  AC9, AC12 and AC13 fail on the script as it was; AC10, AC11 and AC14 pass on it and after; AC1 to AC5 are not
+  changed and pass, because their payload only begins as a PNG does.
+- Not done here: the logo file itself is not touched, and no review was sent to the reviewing model with a record
+  in it, so the token count of such a request is not measured.
+
 ### Changed: the OTel demo's dashboard and backend smoke script read the `gen_ai.agent.*` names beside the earlier ones
 
 - The backend emits nothing new and removes nothing: since 2.0.0 the `fga.authorize` span carries the
